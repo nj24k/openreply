@@ -1,0 +1,82 @@
+# Standalone single-host deployment. Use docker compose -f compose.private.yaml up -d --build
+# Provide runtime settings in .env, never bake credentials into the image.
+# Only the web app listens on the host. Use a trusted HTTPS proxy for Meta callbacks.
+x-process: &process
+  image: openreply-private:local
+  restart: unless-stopped
+  environment: &runtime
+    NODE_ENV: production
+    NEXT_TELEMETRY_DISABLED: "1"
+    NEXTAUTH_URL: ${NEXTAUTH_URL:?Set the HTTPS origin}
+    NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Set a random session key}
+    CRON_SECRET: ${CRON_SECRET:?Set a random scheduler key}
+    ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Set a stable 32-byte hex key}
+    ALLOWED_EMAILS: ${ALLOWED_EMAILS:?Set the owner email}
+    DATABASE_URL: postgresql://openreply:${PG_PASSWORD:?Set a random hex password}@postgres:5432/openreply
+    REDIS_URL: redis://:${QUEUE_PASSWORD:?Set a random hex password}@redis:6379/0
+    EMAIL_FROM: ${EMAIL_FROM:?Set the login sender}
+    EMAIL_SERVER: ${EMAIL_SERVER:-}
+    RESEND_API_KEY: ${RESEND_API_KEY:-}
+    META_GRAPH_API_VERSION: ${META_GRAPH_API_VERSION:-v25.0}
+    META_LOGIN_CONFIG_ID: ${META_LOGIN_CONFIG_ID:-}
+    META_APP_ID: ${META_APP_ID:-}
+    FACEBOOK_APP_SECRET: ${FACEBOOK_APP_SECRET:-}
+    INSTAGRAM_APP_ID: ${INSTAGRAM_APP_ID:-}
+    INSTAGRAM_APP_SECRET: ${INSTAGRAM_APP_SECRET:-}
+    WEBHOOK_VERIFY_TOKEN: ${WEBHOOK_VERIFY_TOKEN:?Set the webhook token}
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: openreply
+      POSTGRES_DB: openreply
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?required}
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "openreply"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${QUEUE_PASSWORD:?required}
+    command: ["sh", "-c", 'exec redis-server --requirepass "$$REDISCLI_AUTH" --appendonly yes --maxmemory-policy noeviction']
+    volumes: ["queuestore:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  web:
+    <<: *process
+    build: .
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    command: ["sh", "-ec", 'test -n "$$EMAIL_SERVER$$RESEND_API_KEY" || { echo "Set EMAIL_SERVER or RESEND_API_KEY"; exit 1; }; npx prisma migrate deploy && exec npm run start']
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit([200,503].includes(r.status)?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 6s
+      retries: 20
+  worker:
+    <<: *process
+    depends_on:
+      web: {condition: service_healthy}
+    command: ["node", "--import", "tsx", "worker/dm-worker.ts"]
+  scheduler:
+    image: openreply-private:local
+    restart: unless-stopped
+    depends_on:
+      web: {condition: service_healthy}
+    environment:
+      CRON_SECRET: ${CRON_SECRET:?required}
+      CRON_BASE_URL: http://web:3000
+    command: ["sh", "scripts/cron.sh"]
+volumes:
+  pgdata:
+  queuestore:
